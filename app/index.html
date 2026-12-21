@@ -1001,9 +1001,9 @@
 
     <div class="sub-toolbar-row">
       <div class="quick-ops">
-        <button type="button" class="op-chip" id="chip-all-files" title="전체 업무 파일·메일 목록 최신 수정일 순으로 보기 (단축키 a)">📂 전체 목록</button>
-        <button type="button" class="op-chip" id="chip-mail-only" title="과거 Outlook 보관 메일만 보기">✉️ 메일 자료만</button>
-        <button type="button" class="op-chip" id="chip-no-mail" title="과거 Outlook 보관 메일을 제외하고 업무 파일만 보기">🚫 메일 자료 제외</button>
+        <button type="button" class="op-chip" id="chip-all-files" title="전체 업무 파일 목록 최신 수정일 순으로 보기 (단축키 a)">📂 전체 목록</button>
+        <button type="button" class="op-chip" id="chip-mail-only" title="필요할 때 과거 Outlook 보관 메일만 검색">✉️ 메일 자료만</button>
+        <button type="button" class="op-chip" id="chip-no-mail" title="기본값: 과거 Outlook 보관 메일을 제외하고 업무 파일만 검색 (해제 시 메일 포함 통합 검색)">🚫 메일 자료 제외</button>
         <button type="button" class="op-chip" id="chip-no-copy" title="검색어에 -복사본 토글">-복사본 제외</button>
         <button type="button" class="op-chip" id="chip-body-only" title="본문 색인이 있는 문서만 보기">본문 있는 문서만</button>
         <button type="button" class="op-chip" id="chip-insert-or" title="OR 조건(|) 추가">OR(|) 추가</button>
@@ -1173,7 +1173,7 @@ let state = {
   scanActive: false,
   folder: '',
   scope: 'all',
-  excludeMail: false,
+  excludeMail: true,
   browseAll: false,
   viewMode: localStorage.getItem(VIEW_KEY) || 'table',
   sideTab: 'facets',
@@ -1204,9 +1204,7 @@ function normalizeLiveQuery(raw) {
 }
 
 function getEffectiveApiQuery(rawQ) {
-  return (state.excludeMail && !/(?:^|\s)-메일보관\//.test(rawQ))
-    ? (rawQ.trim() ? rawQ.trim() + ' -메일보관/' : '-메일보관/')
-    : rawQ;
+  return rawQ;
 }
 
 function buildSearchKey(rawQuery, offset = 0) {
@@ -1425,20 +1423,24 @@ async function postFileAction(endpoint, file, feedbackEl, pendingText, successTe
 /* Sync UI helpers */
 function syncInputs() {
   clearBtn.classList.toggle('visible', q.value.length > 0);
-  chipAllFiles.classList.toggle('active', Boolean(state.browseAll) && !q.value.trim() && !state.folder && !catEl.value && !extEl.value && state.scope !== 'body' && !state.excludeMail);
-  chipMailOnly.classList.toggle('active', extEl.value === 'mail' || catEl.value === '메일자료');
+  chipAllFiles.classList.toggle('active', Boolean(state.browseAll) && !q.value.trim() && !state.folder && !catEl.value && !extEl.value && state.scope !== 'body');
+  chipMailOnly.classList.toggle('active', extEl.value === 'mail' || extEl.value === '.mail' || catEl.value === '메일자료');
   chipNoMail.classList.toggle('active', Boolean(state.excludeMail));
   chipNoCopy.classList.toggle('active', /(?:^|\s)-복사본(?:\s|$)/.test(q.value));
   chipBodyOnly.classList.toggle('active', state.scope === 'body');
 }
 
 function setFolderFilter(folderPath) {
+  const prevFolder = state.folder;
   state.folder = folderPath || '';
   if (state.folder === '메일보관' || state.folder.startsWith('메일보관/')) {
     state.excludeMail = false;
-    syncInputs();
+  } else if ((prevFolder === '메일보관' || prevFolder.startsWith('메일보관/')) && extEl.value !== 'mail' && extEl.value !== '.mail' && catEl.value !== '메일자료') {
+    state.excludeMail = true;
   }
-  runSearch(0);
+  syncInputs();
+  if (q.value.trim().length >= 1 || hasAnyFilter()) runSearch(0);
+  else resetToWelcome();
 }
 
 function setExtFilter(extVal) {
@@ -1464,7 +1466,9 @@ function setExtFilter(extVal) {
 
 function renderBreadcrumbs() {
   crumbList.replaceChildren();
-  const anyFilter = Boolean(state.folder || catEl.value || extEl.value || state.scope === 'body' || state.excludeMail);
+  const isMailScoped = extEl.value === 'mail' || extEl.value === '.mail' || catEl.value === '메일자료' || state.folder === '메일보관' || state.folder.startsWith('메일보관/');
+  const mailIncluded = !state.excludeMail && !isMailScoped;
+  const anyFilter = Boolean(state.folder || catEl.value || extEl.value || state.scope === 'body' || mailIncluded);
   if (breadcrumbBar) breadcrumbBar.style.display = anyFilter ? 'flex' : 'none';
   resetFiltersBtn.style.display = anyFilter ? 'inline-block' : 'none';
   if (!anyFilter) return;
@@ -1491,27 +1495,50 @@ function renderBreadcrumbs() {
   if (catEl.value) {
     const b = node('button', `유형: ${catEl.value} ×`, 'crumb-btn active');
     b.type = 'button';
-    b.onclick = () => { catEl.value = ''; runSearch(0); };
+    b.onclick = () => {
+      const wasMail = catEl.value === '메일자료';
+      catEl.value = '';
+      if (wasMail && extEl.value !== 'mail' && extEl.value !== '.mail' && !(state.folder === '메일보관' || state.folder.startsWith('메일보관/'))) {
+        state.excludeMail = true;
+      }
+      syncInputs();
+      if (q.value.trim().length >= 1 || hasAnyFilter()) runSearch(0);
+      else resetToWelcome();
+    };
     crumbList.append(b);
   }
   if (extEl.value) {
     const label = extEl.options[extEl.selectedIndex]?.textContent || extEl.value;
     const b = node('button', `${label} ×`, 'crumb-btn active');
     b.type = 'button';
-    b.onclick = () => { extEl.value = ''; runSearch(0); };
+    b.onclick = () => {
+      const wasMail = extEl.value === 'mail' || extEl.value === '.mail';
+      extEl.value = '';
+      if (wasMail && catEl.value !== '메일자료' && !(state.folder === '메일보관' || state.folder.startsWith('메일보관/'))) {
+        state.excludeMail = true;
+      }
+      syncInputs();
+      if (q.value.trim().length >= 1 || hasAnyFilter()) runSearch(0);
+      else resetToWelcome();
+    };
     crumbList.append(b);
   }
   if (state.scope === 'body') {
     const b = node('button', '본문 색인만 ×', 'crumb-btn active');
     b.type = 'button';
-    b.onclick = () => { state.scope = 'all'; syncInputs(); runSearch(0); };
+    b.onclick = () => {
+      state.scope = 'all';
+      syncInputs();
+      if (q.value.trim().length >= 1 || hasAnyFilter()) runSearch(0);
+      else resetToWelcome();
+    };
     crumbList.append(b);
   }
-  if (state.excludeMail) {
-    const b = node('button', '메일 자료 제외 ×', 'crumb-btn active');
+  if (mailIncluded) {
+    const b = node('button', '메일 포함 ×', 'crumb-btn active');
     b.type = 'button';
     b.onclick = () => {
-      state.excludeMail = false;
+      state.excludeMail = true;
       syncInputs();
       if (q.value.trim().length >= 1 || hasAnyFilter()) runSearch(0);
       else resetToWelcome();
@@ -2477,7 +2504,7 @@ function renderResultsOnly() {
 }
 
 function hasAnyFilter() {
-  return Boolean(state.browseAll || state.folder || catEl.value || extEl.value || state.scope === 'body' || state.excludeMail);
+  return Boolean(state.browseAll || state.folder || catEl.value || extEl.value || state.scope === 'body');
 }
 
 function resetToWelcome(msg = '검색어를 입력하거나 왼쪽 업무 폴더를 선택해 주세요.') {
@@ -2627,11 +2654,16 @@ async function runSearch(offset = 0, { live = false } = {}) {
 /* Events */
 document.querySelector('#form').onsubmit = e => { e.preventDefault(); clearTimeout(liveTimer); runSearch(0, { live: false }); };
 [catEl, extEl, sortEl].forEach(sel => sel.onchange = () => {
-  if (catEl.value === '메일자료' || extEl.value === 'mail' || extEl.value === '.mail') {
+  const wasMailOnly = chipMailOnly.classList.contains('active');
+  const nowMailOnly = catEl.value === '메일자료' || extEl.value === 'mail' || extEl.value === '.mail';
+  if (nowMailOnly) {
     state.excludeMail = false;
-    syncInputs();
+  } else if (wasMailOnly && !(state.folder === '메일보관' || state.folder.startsWith('메일보관/'))) {
+    state.excludeMail = true;
   }
+  syncInputs();
   if (q.value.trim().length >= 1 || hasAnyFilter()) runSearch(0, { live: false });
+  else resetToWelcome();
 });
 
 function scheduleLiveSearch() {
@@ -2651,9 +2683,13 @@ function scheduleLiveSearch() {
 
 q.addEventListener('input', scheduleLiveSearch);
 clearBtn.onclick = () => {
+  const wasMailFolder = state.folder === '메일보관' || state.folder.startsWith('메일보관/');
   q.value = '';
   state.folder = '';
   state.browseAll = false;
+  if (wasMailFolder && extEl.value !== 'mail' && extEl.value !== '.mail' && catEl.value !== '메일자료') {
+    state.excludeMail = true;
+  }
   syncInputs();
   clearTimeout(liveTimer);
   if (hasAnyFilter()) runSearch(0, { live: false });
@@ -2662,7 +2698,7 @@ clearBtn.onclick = () => {
 };
 
 function toggleBrowseAllFiles() {
-  const isPureAll = state.browseAll && !q.value.trim() && !state.folder && !catEl.value && !extEl.value && state.scope !== 'body' && !state.excludeMail;
+  const isPureAll = state.browseAll && !q.value.trim() && !state.folder && !catEl.value && !extEl.value && state.scope !== 'body';
   if (isPureAll) {
     state.browseAll = false;
     syncInputs();
@@ -2674,7 +2710,7 @@ function toggleBrowseAllFiles() {
   catEl.value = '';
   extEl.value = '';
   state.scope = 'all';
-  state.excludeMail = false;
+  state.excludeMail = true;
   state.browseAll = true;
   sortEl.value = 'mtime_desc';
   syncInputs();
@@ -2684,9 +2720,11 @@ function toggleBrowseAllFiles() {
 chipAllFiles.onclick = toggleBrowseAllFiles;
 
 chipMailOnly.onclick = () => {
-  if (extEl.value === 'mail' || catEl.value === '메일자료') {
-    if (extEl.value === 'mail') extEl.value = '';
+  if (extEl.value === 'mail' || extEl.value === '.mail' || catEl.value === '메일자료') {
+    if (extEl.value === 'mail' || extEl.value === '.mail') extEl.value = '';
     if (catEl.value === '메일자료') catEl.value = '';
+    if (state.folder === '메일보관' || state.folder.startsWith('메일보관/')) state.folder = '';
+    state.excludeMail = true;
     syncInputs();
     if (q.value.trim().length >= 1 || hasAnyFilter()) runSearch(0, { live: false });
     else resetToWelcome();
@@ -2706,8 +2744,12 @@ chipNoMail.onclick = () => {
     if (state.folder === '메일보관' || state.folder.startsWith('메일보관/')) state.folder = '';
   }
   syncInputs();
-  if (q.value.trim().length >= 1 || hasAnyFilter()) runSearch(0, { live: false });
-  else resetToWelcome();
+  if (q.value.trim().length >= 1 || hasAnyFilter()) {
+    runSearch(0, { live: false });
+  } else {
+    resetToWelcome();
+    showToast(state.excludeMail ? '메일 자료 제외(기본)로 전환했습니다.' : '메일 자료를 포함하여 검색합니다.');
+  }
 };
 
 chipNoCopy.onclick = () => {
@@ -2742,7 +2784,7 @@ resetFiltersBtn.onclick = () => {
   catEl.value = '';
   extEl.value = '';
   state.scope = 'all';
-  state.excludeMail = false;
+  state.excludeMail = true;
   state.browseAll = false;
   syncInputs();
   if (q.value.trim().length >= 1) runSearch(0, { live: false });

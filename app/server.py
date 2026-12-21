@@ -2085,9 +2085,10 @@ class Handler(BaseHTTPRequestHandler):
                 limit = min(MAX_LIMIT, max(10, int(q.get('limit', [str(DEFAULT_LIMIT)])[0])))
 
                 parsed = parse_advanced_query(query)
+                non_mail_excludes = [ex for ex in parsed['excludes'] if ex != '메일보관/']
                 has_filter = bool(
-                    browse_all or folder or category or ext_filter or scope == 'body' or exclude_mail
-                    or parsed['excludes'] or parsed['path_filters'] or parsed['ext_tokens']
+                    browse_all or folder or category or ext_filter or scope == 'body'
+                    or non_mail_excludes or parsed['path_filters'] or parsed['ext_tokens']
                     or parsed['phrases'] or parsed['or_groups']
                 )
                 has_term = any(len(t) >= 1 for t in clean(parsed['positive_query']).split())
