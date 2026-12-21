@@ -398,6 +398,7 @@ def build_all():
             f'{PACKAGE_ROOT}/app/start.py',
             f'{PACKAGE_ROOT}/app/server.py',
             f'{PACKAGE_ROOT}/app/catalog.py',
+            f'{PACKAGE_ROOT}/app/trigram_index.py',
             f'{PACKAGE_ROOT}/app/mail_archive.py',
             f'{PACKAGE_ROOT}/app/pst_converter.py',
             f'{PACKAGE_ROOT}/app/pst_worker.cjs',

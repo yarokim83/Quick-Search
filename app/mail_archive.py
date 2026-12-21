@@ -24,6 +24,8 @@ def build_bigram_index(rows):
     """Build a compact 2-gram inverted index (dict[str, array('I')]) over rows['text_all']."""
     idx = {}
     for i, r in enumerate(rows):
+        if i and (i & 1023) == 0:
+            time.sleep(0.0005)
         t = r['text_all']
         n = len(t)
         if n < 2:

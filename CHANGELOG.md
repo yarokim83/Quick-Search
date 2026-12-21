@@ -1,5 +1,15 @@
 # Changelog
 
+## [2.1.0] - 2026-12-21
+### Added & Improved
+- **SQLite FTS5 Trigram 위치 기반 역인덱스 + 장비번호 정확 인덱스(`app/trigram_index.py`) 도입으로 검색 속도 획기적 단축**:
+  - 본문(`1.16 GB` / `46,538`건) 중복 저장 없이(`content=''`, `contentless_delete=1`) 사이드카 DB(`docs_trigram.sqlite`)에 위치 기반 `trigram case_sensitive 0` 역인덱스 + BM25 랭킹(`bm25(docs_tri, 10.0, 3.0, 1.0)`) 구축 및 백그라운드 자동 증분 동기화
+  - `WITHOUT ROWID` 기반 정확 장비번호 인덱스(`doc_equipment`) 추가 → `qc107` 검색 속도 **`>15,000 ms` 타임아웃 → `15.35 ms`** (`rmqc 107` 오탐 제거·`q/c - 107` 누락 복구로 정확도까지 개선)
+  - 3글자 이상 일반·구문·OR·제외어 검색에서 raw `body` 디스크 스캔 완전 제거 (`sheave crack` `3,631 ms` → `34.35 ms`, `재해예방` `5,790 ms` → `2.19 ms`, `감속기` `347 ms` → `8.70 ms`, `트롤리` `212 ms` → `3.45 ms`, `233호` `717 ms` → `8.85 ms`, `"감속기 교체"` `3.86 ms`)
+  - 기존 FTS5 2-gram 질의의 괄호 `OR` 문법 오류(`' '` → `' AND '`) 수정 및 `감속기 -복사본` 파일명 전용 문서 누락·`감속기 | reducer` 본문 누락 버그 해소
+  - 스레드 로컬 `mmap`(2 GB)·64 MB 캐시 읽기 전용 연결 풀, 서버 측 LRU 검색 캐시(`_SEARCH_CACHE`, 재조회 **`0.01 ms`**), 메일 인덱스 워밍 GIL 양보 적용
+  - 프론트엔드 실시간 입력 디바운스(`30ms` → `15ms`) 및 `120ms` 지연 `검색 중…` 표시로 깜빡임 없는 즉각 검색 구현 (`app/index.html`)
+
 ## [2.0.0] - 2026-11-27
 ### Changed (Major Architecture Upgrade)
 - **문서 검색 엔진을 SQLite 내장 FTS5 디스크 2-gram 인덱스로 전면 전환 (`app/server.py`)**:

@@ -2569,8 +2569,13 @@ async function runSearch(offset = 0, { live = false } = {}) {
 
   searchAbort = new AbortController();
 
+  let slowStatusTimer = null;
   if (!append && !live) {
     statusEl.textContent = '검색 중…';
+  } else if (!append && live) {
+    slowStatusTimer = setTimeout(() => {
+      if (g === state.generation) statusEl.textContent = '검색 중…';
+    }, 120);
   } else if (append) {
     loadMoreBtn.disabled = true;
     loadMoreBtn.textContent = '불러오는 중…';
@@ -2593,13 +2598,14 @@ async function runSearch(offset = 0, { live = false } = {}) {
       limit: (live && !append) ? '50' : '100',
     });
     const r = await fetch('/api/search?' + params, { signal: searchAbort.signal });
+    if (slowStatusTimer) clearTimeout(slowStatusTimer);
     if (r.status === 401) { location.reload(); return; }
     if (!r.ok) throw Error();
     const data = await r.json();
     if (g !== state.generation || data.cancelled) return;
 
     if (!append && !data.message) {
-      if (searchCache.size >= 40) {
+      if (searchCache.size >= 60) {
         const oldestKey = searchCache.keys().next().value;
         searchCache.delete(oldestKey);
       }
@@ -2609,6 +2615,7 @@ async function runSearch(offset = 0, { live = false } = {}) {
     const elapsed = ((performance.now() - start) / 1000).toFixed(3);
     applySearchResult(data, offset, live, elapsed);
   } catch (err) {
+    if (slowStatusTimer) clearTimeout(slowStatusTimer);
     if (err && err.name === 'AbortError') return;
     if (g === state.generation) {
       if (!append) activeSearchKey = '';
@@ -2639,7 +2646,7 @@ function scheduleLiveSearch() {
   if (/^[\u3131-\u318E]+$/.test(raw) && !hasAnyFilter()) return;
   const nextKey = buildSearchKey(q.value, 0);
   if (nextKey === activeSearchKey) return;
-  liveTimer = setTimeout(() => runSearch(0, { live: true }), 30);
+  liveTimer = setTimeout(() => runSearch(0, { live: true }), 15);
 }
 
 q.addEventListener('input', scheduleLiveSearch);

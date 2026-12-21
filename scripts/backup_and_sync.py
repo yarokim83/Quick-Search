@@ -21,6 +21,7 @@ SYNC_APP_FILES = (
     'start.py',
     'server.py',
     'catalog.py',
+    'trigram_index.py',
     'mail_archive.py',
     'evidence.py',
     'related.py',

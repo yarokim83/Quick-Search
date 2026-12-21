@@ -22,6 +22,7 @@ from mail_archive import (
     resolve_mail_target_path,
     mail_snippet,
 )
+import trigram_index
 from pst_converter import (
     pick_pst_file,
     resolve_dropped_pst,
@@ -77,6 +78,8 @@ _LIVE_SEARCH_SEQ = 0
 _LAST_SEARCH_AT = 0.0
 _EXCEL_CACHE_LOCK = threading.Lock()
 _EXCEL_PREVIEW_CACHE = OrderedDict()
+_SEARCH_CACHE_LOCK = threading.Lock()
+_SEARCH_CACHE = OrderedDict()
 _CATALOG_LOCK = threading.Lock()
 _CATALOG_CACHE = {
     'sig': None, 'checked_at': 0.0,
@@ -274,7 +277,7 @@ def _sql_filter_doc_ids(conn, doc_ids, required_substrs, phrases, excludes, equi
 
 
 def _fts5_doc_ids(conn, query_bigrams, equipment_nums=()):
-    """Query SQLite disk-backed FTS5 2-gram index in native C (0 RAM, ~2-9ms)."""
+    """Query SQLite disk-backed FTS5 2-gram index in native C (0 RAM, ~1-5ms)."""
     parts = ['g' + bg.encode('utf-8').hex() for bg in query_bigrams[:12]]
     if equipment_nums:
         parts.append('(g7163 OR g712f)')
@@ -284,7 +287,8 @@ def _fts5_doc_ids(conn, query_bigrams, equipment_nums=()):
             parts.append('(' + ' OR '.join(juncs) + ')')
     if not parts:
         return None
-    match_expr = ' '.join(parts)
+    # FTS5 requires explicit AND when combining parenthesized OR groups.
+    match_expr = ' AND '.join(parts)
     try:
         return [r[0] for r in conn.execute('select rowid from search where grams match ?', (match_expr,))]
     except sqlite3.Error:
@@ -440,7 +444,7 @@ def get_catalog_cache_with_index(c=None, force=False):
 
 
 class _ChunkLoader:
-    """On-demand SQLite connection & chunk loader using chunk_doc index."""
+    """On-demand chunk & doc loader reusing a persistent thread-local read-only mmap connection."""
 
     def __init__(self):
         self._conn = None
@@ -448,7 +452,7 @@ class _ChunkLoader:
 
     def conn(self):
         if self._conn is None:
-            self._conn = connect()
+            self._conn = trigram_index.get_catalog_ro_conn()
         return self._conn
 
     def get(self, doc_id):
@@ -471,12 +475,7 @@ class _ChunkLoader:
         return rows
 
     def close(self):
-        if self._conn is not None:
-            try:
-                self._conn.close()
-            except Exception:
-                pass
-            self._conn = None
+        self._conn = None
 
     def __enter__(self):
         return self
@@ -704,15 +703,36 @@ def compute_facets(hits, active_folder=''):
     }
 
 
+def _get_search_cache_key(query, category, scope, ext_filter, sort_by, folder, offset, limit, exclude_mail):
+    from mail_archive import _MAIL_CACHE as _mc
+    with _CATALOG_LOCK:
+        cat_sig = _CATALOG_CACHE['sig']
+    mail_sig = _mc['sig']
+    tri_gen = trigram_index.get_gen() if trigram_index.is_ready() else -1
+    return (query, category, scope, ext_filter, sort_by, folder, offset, limit, bool(exclude_mail), cat_sig, mail_sig, tri_gen)
+
+
 def find(query='', category='', scope='all', ext_filter='', sort_by='score', folder='', offset=0, limit=DEFAULT_LIMIT, exclude_mail=False, live_seq=0):
     global _LAST_SEARCH_AT
     _LAST_SEARCH_AT = time.monotonic()
+    cache_key = _get_search_cache_key(query, category, scope, ext_filter, sort_by, folder, offset, limit, exclude_mail)
+    with _SEARCH_CACHE_LOCK:
+        cached = _SEARCH_CACHE.get(cache_key)
+        if cached is not None:
+            _SEARCH_CACHE.move_to_end(cache_key)
+            return cached
     with _ChunkLoader() as chunk_loader:
-        return _find_impl(
+        res = _find_impl(
             query=query, category=category, scope=scope, ext_filter=ext_filter,
             sort_by=sort_by, folder=folder, offset=offset, limit=limit,
             exclude_mail=exclude_mail, live_seq=live_seq, chunk_loader=chunk_loader,
         )
+    if res is not None:
+        with _SEARCH_CACHE_LOCK:
+            _SEARCH_CACHE[cache_key] = res
+            while len(_SEARCH_CACHE) > 64:
+                _SEARCH_CACHE.popitem(last=False)
+    return res
 
 
 def _find_impl(query='', category='', scope='all', ext_filter='', sort_by='score', folder='', offset=0, limit=DEFAULT_LIMIT, exclude_mail=False, live_seq=0, chunk_loader=None):
@@ -829,9 +849,106 @@ def _find_impl(query='', category='', scope='all', ext_filter='', sort_by='score
     has_qc_equipment = bool(equipment_patterns)
     fetched_bodies = {}
     doc_fts_confirmed = set()
+    doc_tri_scores = {}
     if need_docs:
         docs_cache, aliases_cache, folders_cache, doc_by_id, aliases_bidx, folders_bidx = get_catalog_cache_with_index()
-        if query_bigrams or has_qc_equipment:
+        tri_handled = False
+        if (query_bigrams or has_qc_equipment or or_groups) and trigram_index.is_ready() and not record and not rx_terms:
+            eq_nums_set = {num for num, _ in equipment_pairs}
+            non_eq_substrs = [s for s in required_substrs if s not in eq_nums_set]
+            eq_scores = trigram_index.query_equipment(equipment_pairs, scope=scope) if equipment_pairs else None
+            tri_scores, rem_sub, rem_ex, rem_or = trigram_index.query_trigram(
+                non_eq_substrs, phrases, excludes, or_groups, scope=scope,
+            )
+            if live_seq and live_seq != _LIVE_SEARCH_SEQ:
+                return None
+
+            combined = None
+            if eq_scores is not None and tri_scores is not None:
+                if len(eq_scores) <= len(tri_scores):
+                    combined = {did: sc + tri_scores[did] for did, sc in eq_scores.items() if did in tri_scores}
+                else:
+                    combined = {did: eq_scores[did] + sc for did, sc in tri_scores.items() if did in eq_scores}
+            elif eq_scores is not None:
+                combined = dict(eq_scores)
+            elif tri_scores is not None:
+                combined = dict(tri_scores)
+
+            if combined is not None:
+                tri_handled = True
+                # Intersect any remaining 2-char mandatory substrings via fast FTS5 2-gram index
+                short_bgs = [s for s in rem_sub if len(s) == 2]
+                if short_bgs and combined:
+                    fts2_ids = _fts5_doc_ids(chunk_loader.conn(), short_bgs)
+                    if fts2_ids is not None:
+                        fts2_set = set(fts2_ids)
+                        combined = {did: sc for did, sc in combined.items() if did in fts2_set}
+                        # Keep 2-char terms when scope=='body' since search FTS5 indexes path+body.
+                        if scope != 'body':
+                            rem_sub = [s for s in rem_sub if len(s) != 2]
+
+                # Cheap metadata pre-filter
+                docs_cand = []
+                for did, sc in combined.items():
+                    r = doc_by_id.get(did)
+                    if r is None:
+                        continue
+                    if category and r['category'] != category:
+                        continue
+                    if allowed_exts_set is not None and r['extension'] not in allowed_exts_set:
+                        continue
+                    if scope == 'body' and r['status'] not in ('ready', 'partial'):
+                        continue
+                    if path_filters and not all(pf in r['path_clean'] for pf in path_filters):
+                        continue
+                    docs_cand.append(r)
+                    doc_tri_scores[did] = sc
+
+                # If no residual <3-char constraints remain, we are 100% confirmed with ZERO body reads!
+                if not rem_sub and not rem_ex and not rem_or:
+                    doc_fts_confirmed.update(r['id'] for r in docs_cand)
+                else:
+                    need_sql_ids = []
+                    for r in docs_cand:
+                        pc = r['path_clean']
+                        if not rem_ex and not rem_or and scope != 'body' and all(s in pc for s in rem_sub):
+                            doc_fts_confirmed.add(r['id'])
+                            continue
+                        if r['status'] in ('ready', 'partial'):
+                            need_sql_ids.append(r['id'])
+                        elif not rem_or and all(s in pc for s in rem_sub) and all(ex not in pc for ex in rem_ex):
+                            doc_fts_confirmed.add(r['id'])
+                    if need_sql_ids:
+                        if not rem_or:
+                            sql_ok = _sql_filter_doc_ids(
+                                chunk_loader.conn(), need_sql_ids,
+                                rem_sub, [], rem_ex, [], scope, live_seq=live_seq,
+                            )
+                            if sql_ok is None:
+                                return None
+                            doc_fts_confirmed.update(sql_ok)
+                        else:
+                            c_body = chunk_loader.conn()
+                            for i in range(0, len(need_sql_ids), 500):
+                                if live_seq and live_seq != _LIVE_SEARCH_SEQ:
+                                    return None
+                                batch = need_sql_ids[i:i + 500]
+                                ph = ','.join('?' for _ in batch)
+                                for did, btxt in c_body.execute(f'select id, body from docs where id in ({ph})', batch):
+                                    if btxt:
+                                        fetched_bodies[did] = clean(btxt)
+                    docs_cand = [r for r in docs_cand if r['id'] in doc_fts_confirmed or r['id'] in fetched_bodies]
+
+                if scope == 'body':
+                    doc_rows = docs_cand
+                else:
+                    aliases_cand = _narrow_rows_by_bigrams(aliases_cache, aliases_bidx, query_bigrams, require_qc=has_qc_equipment)
+                    folders_cand = _narrow_rows_by_bigrams(folders_cache, folders_bidx, query_bigrams, require_qc=has_qc_equipment)
+                    doc_rows = chain(docs_cand, aliases_cand, folders_cand)
+
+        if tri_handled:
+            pass
+        elif query_bigrams or has_qc_equipment:
             eq_nums = tuple(num for num, _ in equipment_pairs)
             fts_ids = _fts5_doc_ids(chunk_loader.conn(), query_bigrams, equipment_nums=eq_nums)
             if live_seq and live_seq != _LIVE_SEARCH_SEQ:
@@ -1030,7 +1147,10 @@ def _find_impl(query='', category='', scope='all', ext_filter='', sort_by='score
             continue
 
         if doc_id in doc_fts_confirmed:
-            score = 1 if r['status'] in ('ready', 'partial') else 0
+            if doc_id in doc_tri_scores:
+                score = round(doc_tri_scores[doc_id] * 10, 2)
+            else:
+                score = 1 if r['status'] in ('ready', 'partial') else 0
         elif body:
             score = _count_capped3(body, sc0) if sc0 is not None else sum(_count_capped3(body, s) for s in score_substrs)
             if equipment_pairs:
@@ -1041,7 +1161,7 @@ def _find_impl(query='', category='', scope='all', ext_filter='', sort_by='score
                 doc_body_by_id[doc_id] = body
         else:
             score = 0
-        if scope != 'body':
+        if scope != 'body' and doc_id not in doc_tri_scores:
             name = r['name_clean']
             if sc0 is not None:
                 score += 8 * (sc0 in name) + 2 * (sc0 in path)
@@ -1091,7 +1211,10 @@ def _find_impl(query='', category='', scope='all', ext_filter='', sort_by='score
                 bool(record)
                 or (bool(drawing_numbers) and r['extension'] == '.pdf' and r['status'] == 'partial')
                 or (bool(qc_title_patterns) and r['extension'] == '.pdf' and r['status'] == 'partial' and bool(re.search(r'(?<![a-z0-9])qc(?![a-z0-9])', path)))
-                or (not record and bool(context_patterns) and bool(body) and all(pattern.search(body) for pattern in context_patterns))
+                or (not record and not live_seq and bool(context_patterns) and (
+                    (bool(body) and all(pattern.search(body) for pattern in context_patterns))
+                    or (doc_id in doc_tri_scores and len(doc_tri_scores) <= 40)
+                ))
             )
             doc_chunks = chunk_loader.get(doc_id) if (need_chunks and r['status'] in ('ready', 'partial')) else ()
             if record:
@@ -1133,7 +1256,10 @@ def _find_impl(query='', category='', scope='all', ext_filter='', sort_by='score
                         drawing_chunks[doc_id] = chunk
                         priority_ids.add(doc_id)
                         break
-            if not record and context_patterns and all(pattern.search(body) for pattern in context_patterns):
+            if not record and not live_seq and context_patterns and (
+                (bool(body) and all(pattern.search(body) for pattern in context_patterns))
+                or (doc_id in doc_tri_scores and len(doc_tri_scores) <= 40)
+            ):
                 for chunk in doc_chunks:
                     chunk_text = chunk.get('text_clean')
                     if chunk_text is None:
@@ -1363,6 +1489,7 @@ def run_scan_once():
                 _CATALOG_CACHE['checked_at'] = 0.0
             get_catalog_cache()
             get_mail_cache(force_check=True)
+            threading.Thread(target=trigram_index.sync_incremental, daemon=True).start()
         else:
             c = connect()
             state(c, 'scan_running', '0')
@@ -1396,6 +1523,7 @@ def run_index_batch(limit=INDEX_BATCH_SIZE):
                 with _CATALOG_LOCK:
                     _CATALOG_CACHE['checked_at'] = 0.0
                 get_catalog_cache()
+            trigram_index.sync_incremental(updated_ids)
         return count
     except Exception:
         return 0
@@ -1937,6 +2065,7 @@ class Handler(BaseHTTPRequestHandler):
                 st['is_local_client'] = self.is_local_client()
                 st['remote_mode'] = REMOTE_MODE
                 st['pin_enabled'] = bool(ACCESS_PIN)
+                st['trigram'] = trigram_index.get_status()
                 return self.send(json.dumps(st, ensure_ascii=False).encode())
             if u.path == '/api/pst/status':
                 return self.send(json.dumps(get_job_status(), ensure_ascii=False).encode())
@@ -2131,6 +2260,10 @@ def warm_cache():
         get_catalog_cache(c)
         group_related(c, [])
         c.close()
+    except Exception:
+        pass
+    try:
+        trigram_index.schedule_build_if_needed()
     except Exception:
         pass
     try:
